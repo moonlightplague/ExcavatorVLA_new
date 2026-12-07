@@ -36,7 +36,6 @@ class LoadedRecoveryCollection:
         self.best = (float("inf"), 0.)
         self.expert = None
         self.handoff = None
-        self.limit = None
         self.expert_start = None
         self.failure = None
         self.accepted = False
@@ -79,27 +78,31 @@ class LoadedRecoveryCollection:
                 self.best = distance, float(state[0])
             if self.controlled_overshoot and self.perturbation_start is None and not active:
                 bounds = self.scene["canonical_joint_limits_rad"][0]
-                if distance <= 2.35 and abs(state[4]) >= .12 and bounds[0] + .45 < state[0] < bounds[1] - .45:
+                direction = float(np.sign(state[4]))
+                room = bounds[1] - state[0] if direction > 0 else state[0] - bounds[0]
+                if distance <= 2.35 and abs(state[4]) >= .12 and room >= .84:
                     self.perturbation_start = float(state[0])
-                    self.perturbation_direction = float(np.sign(state[4]))
+                    self.perturbation_direction = direction
             if self.perturbation_start is not None and not active:
-                moved = abs(float(state[0]) - self.perturbation_start)
+                moved = self.perturbation_direction * (float(state[0]) - self.perturbation_start)
                 bounds = self.scene["canonical_joint_limits_rad"][0]
-                if (moved < .32 and self.perturbation_steps < 24
-                        and bounds[0] + .12 < state[0] < bounds[1] - .12):
-                    self.perturbation_steps += 1
-                    return np.asarray([.28 * self.perturbation_direction, 0., 0., 0.], dtype=np.float32), "collection_perturbation"
-                active = distance >= self.best[0] + .30 and moved >= .12
-                if not active:
-                    self.failure = "Controlled deviation did not produce the intended overshoot"
+                # Stop based on motion beyond the observed closest approach. The total
+                # perturbation from its pre-alignment start is only a safety bound.
+                if (moved >= .72 or self.perturbation_steps >= 32
+                        or not bounds[0] + .12 < state[0] < bounds[1] - .12):
+                    self.failure = "Controlled deviation reached its motion budget before a measured overshoot"
                     self.complete = True
                     return None, "collection_finished"
+                self.perturbation_steps += 1
+                return np.asarray([.28 * self.perturbation_direction, 0., 0., 0.], dtype=np.float32), "collection_perturbation"
             if not active:
                 return None, "collection_model_prefix"
             self.handoff = {
                 "step": step, "cycle": cycle + 1, "bucket_source_particles": retained,
                 "baseline_delivered_particles": self.repeated.transfer["payload_particles"],
                 "distance_to_unload_target_m": distance, "closest_distance_m": self.best[0],
+                "closest_swing_rad": self.best[1],
+                "swing_past_closest_rad": abs(float(state[0]) - self.best[1]),
                 "swing_pos_rad": float(state[0]), "swing_rate_rad_s": float(state[4]),
                 "controlled_perturbation_steps": self.perturbation_steps,
             }

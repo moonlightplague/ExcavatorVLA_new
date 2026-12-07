@@ -36,7 +36,10 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def prepare(experiment, output, policy_type="smolvla", replan_interval=None):
+def prepare(experiment, output, policy_type="smolvla", replan_interval=None, *,
+            checkpoint=None, dataset=None, checkpoint_step=None,
+            expected_episodes=200, expected_test_episodes=40, raw_root=None,
+            recorded_footprint=False):
     import numpy as np
     import pandas as pd
     from baseline.coarse_acceptance import validate_mass_report
@@ -45,14 +48,17 @@ def prepare(experiment, output, policy_type="smolvla", replan_interval=None):
     split_path = experiment / 'prepared/split_manifest.json'
     split = read(split_path)
     test_ids = split['test']
-    if (len(test_ids) != 40 or len(set(test_ids)) != 40
+    if (len(test_ids) != expected_test_episodes or len(set(test_ids)) != expected_test_episodes
             or set(test_ids) & (set(split['train']) | set(split['validation']))):
-        raise ValueError('Expected 40 distinct sealed parents with no train/validation overlap')
-    dataset = (BASE / 'data/repeat/export_repeat').resolve()
-    if policy_type == 'act' and (experiment / 'train/resolved_settings.json').is_file():
+        raise ValueError('Expected distinct sealed parents with no train/validation overlap')
+    explicit_checkpoint = checkpoint is not None
+    explicit_dataset = dataset is not None
+    dataset = Path(dataset).resolve() if explicit_dataset else (BASE / 'data/repeat/export_repeat').resolve()
+    if not explicit_dataset and policy_type == 'act' and (experiment / 'train/resolved_settings.json').is_file():
         dataset = Path(read(experiment / 'train/resolved_settings.json')['dataset']['root']).resolve()
-    checkpoint = experiment / ('train/checkpoints/040000/pretrained_model' if policy_type == 'act' else 'train/checkpoints/step_20000/pretrained_model')
-    if policy_type == 'act':
+    checkpoint = (Path(checkpoint).resolve() if explicit_checkpoint else experiment /
+        ('train/checkpoints/040000/pretrained_model' if policy_type == 'act' else 'train/checkpoints/step_20000/pretrained_model'))
+    if policy_type == 'act' and not explicit_checkpoint:
         status = read(experiment / 'status.json')
         if status.get('phase') != 'completed' or status.get('step') != 40000:
             raise ValueError('ACT training must be completed before evaluation')
@@ -62,7 +68,7 @@ def prepare(experiment, output, policy_type="smolvla", replan_interval=None):
                            if policy_type == 'act' and config_path.exists()
                            else 100 if policy_type == 'act' else 3)
     if not (checkpoint / 'model.safetensors').is_file():
-        raise ValueError('The completed step_20000 checkpoint is missing')
+        raise ValueError(f'The requested completed checkpoint is missing: {checkpoint}')
     info = read(dataset / 'meta/info.json')
     publication = dataset
     if info.get('relabel', {}).get('kind') == 'newton_repeat_control_reconstruction_v1':
@@ -70,10 +76,11 @@ def prepare(experiment, output, policy_type="smolvla", replan_interval=None):
         from excavator_vlm.data.control_repair import require_control_repair_gate
         require_control_repair_gate(dataset, read(dataset / 'audit.json')['fingerprint'])
         publication = Path(info['relabel']['source']).resolve()
-    if info['fps'] != 10 or info['total_episodes'] != 200:
+    if info['fps'] != 10 or info['total_episodes'] != expected_episodes:
         raise ValueError('The repeat source publication differs from the frozen experiment')
     receipts = {}
-    for path in (BASE / 'data/repeat/raw').glob('run_*/episode_*/export.json'):
+    raw_root = Path(raw_root) if raw_root is not None else BASE / 'data/repeat/raw'
+    for path in raw_root.glob('run_*/episode_*/export.json'):
         receipt = read(path)
         if not receipt.get('validated') or Path(receipt['export_dir']).resolve() != publication:
             continue
@@ -81,8 +88,8 @@ def prepare(experiment, output, policy_type="smolvla", replan_interval=None):
         if eid in receipts:
             raise ValueError(f'Duplicate source receipt for export episode {eid}')
         receipts[eid] = path.resolve()
-    if set(receipts) != set(range(200)):
-        raise ValueError('Export receipts do not map one-to-one onto the 200 parents')
+    if set(receipts) != set(range(expected_episodes)):
+        raise ValueError('Export receipts do not map one-to-one onto the selected parents')
     meta = pd.concat([pd.read_parquet(p) for p in sorted(dataset.glob('meta/episodes/**/*.parquet'))])
     tasks = pd.read_parquet(dataset / 'meta/tasks.parquet')
     firsts = {}
@@ -129,6 +136,8 @@ def prepare(experiment, output, policy_type="smolvla", replan_interval=None):
                             source_meta=str(source_meta), source_receipt=str(receipt),
                             source_quality_gate=str(quality), source_evidence=evidence,
                             source_scene_seed=m['repeat_baseline']['scene_seed']))
+        if recorded_footprint:
+            reference['profile']['sand_polygon_xy'] = applied['scene_context']['sand_polygon_xy']
         path = output / 'references' / f'export_episode_{eid:04d}.json'
         if path.exists() and read(path) != reference:
             raise ValueError('Prepared reference changed; use a new output directory')
@@ -138,7 +147,7 @@ def prepare(experiment, output, policy_type="smolvla", replan_interval=None):
                            policy_seed=20261117 + position, source_parent=m['episode_id']))
     manifest = dict(schema_version=('act_original_40k_heldout40_v1' if policy_type == 'act' else 'smolvla_history_20k_heldout40_v3'), created_from=str(experiment),
                     checkpoint=str(checkpoint), dataset=str(dataset), split_sha256=digest(split_path),
-                    requested_episodes=40, cycles_per_episode=10, cycle_step_limit=0, episode_step_limit=5000,
+                    requested_episodes=expected_test_episodes, cycles_per_episode=10, cycle_step_limit=0, episode_step_limit=5000,
                     replan_interval=replan_interval, control_hz=10, scenes=scenes,
                     source_identity='newton_source_material_ids_excluding_initial_bucket_and_truck',
                     material_position_telemetry=True,
@@ -160,6 +169,11 @@ def prepare(experiment, output, policy_type="smolvla", replan_interval=None):
         action_chunk_size = read(checkpoint / 'config.json').get('chunk_size', 100)
         manifest['scope'] = manifest['scope'].replace('continuous history',
             f'current observation, predict {action_chunk_size} actions, execute {replan_interval}')
+    if explicit_checkpoint:
+        if type(checkpoint_step) is not int or checkpoint_step < 1:
+            raise ValueError('An explicit checkpoint requires its recorded optimizer step')
+        manifest.update(schema_version=f'{policy_type}_explicit_checkpoint_heldout{expected_test_episodes}_v1',
+                        policy_type=policy_type, checkpoint_step=checkpoint_step)
     path = output / 'manifest.json'
     if path.exists() and read(path) != manifest:
         raise ValueError('Evaluation manifest differs from the existing output')

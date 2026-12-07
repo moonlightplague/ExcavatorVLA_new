@@ -72,6 +72,33 @@ class PhysicalCycleTests(unittest.TestCase):
         self.assertEqual(result['repeat_cycles_successful'], 10)
         self.assertEqual(result['repeat_final_payload_mass_kg'], 500.)
 
+    def test_residue_does_not_fail_a_qualified_deposit_or_change_cycle_boundaries(self):
+        def run(residue):
+            settings = spec(1)
+            # New physical specs no longer need the historical empty-bucket threshold.
+            settings.pop('return_empty_bucket_particles')
+            m = make_repeated_task(settings, observation(), started_wall=0.)
+            ids = list(range(20))
+            delivered = ids[:10]
+            remaining = ids[10:] if residue else []
+            sequence = [observation(bucket=ids)] * 3
+            sequence += [observation(tip=(7.,0.,4.), angle=-2., bucket=ids)]
+            sequence += [observation(tip=(7.,0.,4.), bucket=remaining, truck=delivered)] * 3
+            sequence += [observation(bucket=remaining, truck=delivered)] * 3
+            for step, reply in enumerate(sequence):
+                event = m.observe(reply, step, step / 10)
+            self.assertEqual(event, 'finished')
+            return m.result(final=True, wall=len(sequence) / 10)
+
+        empty, residue = run(False), run(True)
+        self.assertTrue(residue['repeat_collection_success'])
+        self.assertEqual(residue['repeat_cycles_successful'], 1)
+        self.assertFalse(residue['repeat_empty_bucket_required'])
+        self.assertEqual(residue['repeat_cycles'][0]['retained_particles'], 10)
+        self.assertEqual(residue['repeat_cycles'][0]['delivered_mass_kg'], 50.)
+        for key in ('start_step', 'end_step', 'dump_step', 'returned', 'physical_cycle_completed'):
+            self.assertEqual(empty['repeat_cycles'][0][key], residue['repeat_cycles'][0][key])
+
     def test_idle_opening_in_pile_cannot_create_cycles_or_trigger_500_step_timeout(self):
         m = make_repeated_task(spec(), observation(), started_wall=0.)
         for step in range(650):

@@ -150,9 +150,12 @@ def summarize(output, manifest):
                                                            "terminal_phase", "cycles")})
         scenes.setdefault(str(job["scene"]), {})[job["arm"]] = record
     completed = sum(record["status"] == "completed" for pair in scenes.values() for record in pair.values())
+    for scene, historical in manifest.get("historical_matched_baseline", {}).items():
+        scenes.setdefault(scene, {}).setdefault("baseline", {**historical, "reused_baseline": True})
     paired = {}
     for scene, pair in scenes.items():
-        if all(item["status"] == "completed" for item in pair.values()):
+        if {"baseline", "candidate"} <= pair.keys() and all(
+                pair[arm]["status"] == "completed" for arm in ("baseline", "candidate")):
             baseline, candidate = pair["baseline"], pair["candidate"]
             paired[scene] = {"completed_cycle_change": candidate["completed"] - baseline["completed"],
                              "successful_cycle_change": candidate["successful"] - baseline["successful"],

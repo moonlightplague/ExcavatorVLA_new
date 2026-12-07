@@ -253,7 +253,8 @@ def main():
         parser.error(f'Checkpoint directory does not exist: {args.checkpoint}')
     info = json.loads((args.dataset / 'meta/info.json').read_text())
     action_transfer = None
-    if args.policy_type in ('pi05', 'act'):
+    if args.policy_type in ('pi05', 'act') or (args.policy_type == 'smolvla'
+            and (args.checkpoint / 'benchmark_provenance.json').is_file()):
         from excavator_vlm.data.action_limits import action_contract, check_checkpoint_contract
         action_contract(info)
         if not args.replay_reference:
@@ -367,6 +368,9 @@ def main():
     elif args.policy_type == 'smolvla' and (args.checkpoint / 'observation_history.json').is_file():
         from smolvla_history import validate_history
         config['observation_history'] = validate_history(json.loads((args.checkpoint / 'observation_history.json').read_text()))
+        step_file = args.checkpoint.parent / 'training_state/training_step.json'
+        if step_file.is_file():
+            config['checkpoint_step'] = json.loads(step_file.read_text())['step']
     config['metric_definitions'] = METRIC_DEFINITIONS
     if args.reference_episode and args.reference_episode.is_file():
         config['reference_setup_sha256'] = hashlib.sha256(args.reference_episode.read_bytes()).hexdigest()

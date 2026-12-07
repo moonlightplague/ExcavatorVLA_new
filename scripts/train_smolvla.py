@@ -30,7 +30,8 @@ def load_settings(path, run_output=None):
     launcher = settings.pop('launcher', {})
     if not isinstance(launcher, dict):
         raise ValueError('launcher must be a mapping.')
-    unknown = set(launcher) - {'output_root', 'hf_home', 'gpu_ids', 'mixed_precision', 'micro_batch_size'}
+    unknown = set(launcher) - {'output_root', 'hf_home', 'gpu_ids', 'mixed_precision', 'micro_batch_size',
+                               'cuda_memory_limit_gib'}
     if unknown:
         raise ValueError(f'Unknown launcher settings: {sorted(unknown)}')
     gpu_ids = launcher.get('gpu_ids', [0])
@@ -46,6 +47,11 @@ def load_settings(path, run_output=None):
             raise ValueError(f'{section} must be a mapping.')
     history = settings.pop('observation_history', None)
     prepared = settings.pop('prepared_data', None)
+    sampling = settings.pop('training_sampling', None)
+    memory_limit = launcher.get('cuda_memory_limit_gib')
+    if memory_limit is not None and (isinstance(memory_limit, bool)
+            or not isinstance(memory_limit, (int, float)) or memory_limit <= 0):
+        raise ValueError('cuda_memory_limit_gib must be a positive number')
     micro_batch = launcher.get('micro_batch_size')
     if micro_batch is not None and (type(micro_batch) is not int or micro_batch < 1):
         raise ValueError('launcher.micro_batch_size must be positive')
@@ -62,6 +68,12 @@ def load_settings(path, run_output=None):
         'hf_home': str(resolve_path(launcher.get('hf_home', 'models/hf-cache'), path.parent)),
         'output_root': str(resolve_path(launcher.get('output_root', 'outputs/train'), path.parent)),
     }
+    if memory_limit is not None:
+        launcher['cuda_memory_limit_gib'] = float(memory_limit)
+    if sampling is not None:
+        if history is None or not isinstance(sampling, dict):
+            raise ValueError('Cycle sampling requires explicit historical-data preparation')
+        launcher['training_sampling'] = sampling
     if history is not None:
         from prepare_smolvla_history import resolve_dataset
         from smolvla_history import history_spec
@@ -140,11 +152,13 @@ def build_train_config(settings):
     return cfg
 
 
-def install_trainer_adapters(trainer, cfg, history=None, stats=None, provenance=None):
+def install_trainer_adapters(trainer, cfg, history=None, stats=None, provenance=None,
+                             sampling=None, accelerator=None):
     """Keep compatibility changes local to this process, not site-packages."""
     from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
     make_dataset = trainer.make_dataset
+    dataset_holder = {}
 
     @functools.wraps(make_dataset)
     def make_excavator_dataset(*args, **kwargs):
@@ -161,9 +175,13 @@ def install_trainer_adapters(trainer, cfg, history=None, stats=None, provenance=
             dataset.meta.stats = {**dataset.meta.stats, **{
                 key: {name: torch.tensor(value, dtype=torch.float32) for name, value in values.items()}
                 for key, values in stats.items()}}
+        dataset_holder['dataset'] = dataset
         return dataset
 
     trainer.make_dataset = make_excavator_dataset
+    if sampling is not None:
+        from smolvla_cycle_sampling import install_loader
+        install_loader(dataset_holder, cfg, accelerator, sampling)
 
     make_policy = trainer.make_policy
 
@@ -301,6 +319,16 @@ def run_training(cfg, launcher, config_path):
     from accelerate.utils import DistributedDataParallelKwargs
     from lerobot.scripts import lerobot_train as trainer
 
+    if launcher.get('cuda_memory_limit_gib') is not None and cfg.policy.device.startswith('cuda'):
+        import torch
+        rank = int(os.environ.get('LOCAL_RANK', 0))
+        torch.cuda.set_device(rank)
+        total = torch.cuda.get_device_properties(rank).total_memory
+        fraction = launcher['cuda_memory_limit_gib'] * 2**30 / total
+        if not 0 < fraction <= 1:
+            raise ValueError('Configured per-process CUDA allocator limit exceeds GPU capacity')
+        torch.cuda.set_per_process_memory_fraction(fraction, device=rank)
+
     accelerator = Accelerator(
         mixed_precision=launcher['mixed_precision'], cpu=cfg.policy.device == 'cpu',
         step_scheduler_with_optimizer=False,
@@ -327,6 +355,9 @@ def run_training(cfg, launcher, config_path):
                 'global_effective_batch': cfg.batch_size * accelerator.num_processes
                     * accelerator.gradient_accumulation_steps,
                 'history': launcher.get('observation_history'),
+                'micro_batch_size': launcher.get('micro_batch_size'),
+                'cuda_memory_limit_gib': launcher.get('cuda_memory_limit_gib'),
+                'training_sampling': launcher.get('training_sampling'),
             }, indent=2) + '\n')
         accelerator.wait_for_everyone()
 
@@ -383,8 +414,21 @@ def run_training(cfg, launcher, config_path):
                 or provenance['dataset'] != str(Path(cfg.dataset.root).resolve())):
             raise ValueError('Prepared training provenance differs from the requested data/statistics')
         require_control_repair_gate(cfg.dataset.root, provenance['dataset_fingerprint'])
-    install_trainer_adapters(trainer, cfg, history, stats, provenance)
+        if provenance.get('training_sampling') != launcher.get('training_sampling'):
+            raise ValueError('Training sampling differs from the frozen preparation provenance')
+    install_trainer_adapters(trainer, cfg, history, stats, provenance,
+                             launcher.get('training_sampling'), accelerator)
     trainer.train(cfg, accelerator)
+    if cfg.policy.device.startswith('cuda'):
+        import torch
+        from success_eval_runtime import atomic_json
+        atomic_json(cfg.output_dir / f'cuda_memory_rank_{accelerator.process_index}.json', {
+            'rank': accelerator.process_index,
+            'peak_allocated_bytes': torch.cuda.max_memory_allocated(),
+            'peak_reserved_bytes': torch.cuda.max_memory_reserved(),
+            'logical_batch_per_gpu': cfg.batch_size,
+            'micro_batch_size': launcher.get('micro_batch_size'),
+        })
     if accelerator.is_main_process:
         if history is not None:
             from success_eval_runtime import atomic_json

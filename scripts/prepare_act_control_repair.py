@@ -13,7 +13,8 @@ BASE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(BASE / 'ExcavatorVLA-vlm'), str(BASE / 'scripts')]
 
 
-def build(source, output, split_source):
+def build(source, output, split_source, *, expected_episodes=200,
+          expected_frames=493456, raw_root=None):
     import numpy as np
     import pandas as pd
     from excavator_vlm.data.action_limits import BUCKET20_PROFILE, PROFILES
@@ -31,8 +32,8 @@ def build(source, output, split_source):
     split = json.loads(Path(split_source).read_text())
     validate_split(split, frames.episode_index.unique(), report['fingerprint'])
     info = json.loads((source / 'meta/info.json').read_text())
-    if len(frames.episode_index.unique()) != 200 or len(frames) != 493456:
-        raise ValueError('Expected the original 200 complete repeated parents')
+    if len(frames.episode_index.unique()) != expected_episodes or len(frames) != expected_frames:
+        raise ValueError('Source episode/frame totals differ from the selected immutable publication')
     staging = output / 'dataset.building'
     staging.mkdir()
     shutil.copytree(source / 'meta', staging / 'meta')
@@ -82,14 +83,15 @@ def build(source, output, split_source):
             state_change='causal previous actions only; measured joints/velocities/errors/geometry/fill preserved',
             training_gate='control_replay_gate.json must pass three complete ten-cycle replays'))
     write(staging / 'meta/info.json', info)
-    # The only fitted publication statistics are based on the 140 frozen training parents.
+    # Fit publication statistics only on the frozen training parents.
     stats = json.loads((source / 'meta/stats.json').read_text())
     fitted = training_stats(merged, split['train'])
     stats.update(fitted)
     write(staging / 'meta/stats.json', stats)
     write(output / 'train_normalization_stats.json', fitted)
     evidence = []
-    for path in (BASE / 'data/repeat/raw').glob('run_*/episode_*/export.json'):
+    raw_root = Path(raw_root) if raw_root is not None else BASE / 'data/repeat/raw'
+    for path in raw_root.glob('run_*/episode_*/export.json'):
         receipt = json.loads(path.read_text())
         if not receipt.get('validated') or Path(receipt['export_dir']).resolve() != source:
             continue
@@ -107,8 +109,8 @@ def build(source, output, split_source):
             parent_id=meta['episode_id'], source_export_episode=eid,
             evidence=dict(path=f'provenance/episode_{eid:04d}/meta.json',
                           sha256=file_hash(meta_path), field='repeat_baseline.soil_backend')))
-    if sorted(e['episode_index'] for e in evidence) != list(range(200)):
-        raise ValueError('Source receipts do not cover all 200 parents exactly once')
+    if sorted(e['episode_index'] for e in evidence) != list(range(expected_episodes)):
+        raise ValueError('Source receipts do not cover all selected parents exactly once')
     write(staging / 'backend_provenance.json', dict(schema_version='excavator_backend_provenance_v1',
                                                   soil_backend='newton_mpm', episodes=evidence))
     write(output / 'status.json', dict(phase='auditing_candidate', updated_at=now()))
@@ -122,12 +124,12 @@ def build(source, output, split_source):
         training_ready=False, source_fingerprint=report['fingerprint'], dataset_fingerprint=audit['fingerprint'],
         episodes=repairs, preserved_parent_split=True, labels_clipped=False,
         video_files_linked=linked, video_files_copied=copied,
-        statistics_scope='140 frozen training parents only'))
+        statistics_scope=f'{len(split["train"])} frozen training parents only'))
     if inventory(source) != before:
         raise ValueError('Original source bytes changed while preparing candidate')
     staging.rename(output / 'dataset')
     write(output / 'status.json', dict(phase='candidate_prepared_waiting_replays', updated_at=now(),
-        source_unchanged=True, dataset_fingerprint=audit['fingerprint'], episodes=200,
+        source_unchanged=True, dataset_fingerprint=audit['fingerprint'], episodes=expected_episodes,
         frames=len(merged), split_counts={k: len(split[k]) for k in ('train', 'validation', 'test')}))
     return output / 'dataset'
 

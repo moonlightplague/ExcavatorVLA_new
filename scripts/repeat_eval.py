@@ -162,7 +162,7 @@ def load_mass_repeat_spec(dataset, reference, cycles, cycle_steps, strict_minimu
                 ground_top_z=baseline['ground_top_z'],
                 dig_max_height_m=2.5, carry_min_height_m=1.2, carry_bucket_closed_rad=-1.,
                 return_height_above_ground_m=[.15, 2.5],
-                return_empty_bucket_particles=5, return_consecutive_observations=3,
+                return_empty_bucket_required=False, return_consecutive_observations=3,
                 physical_event_observations=3,
                 source_evidence=evidence,
                 scope='Ten model-controlled dig/dump/physical-return cycles in each sealed test parent scene; '

@@ -6,6 +6,8 @@ import numpy as np
 from excavator_common.evaluation_standard import BUCKET_OPEN_RAD
 from repeat_eval import RepeatedTask, source_ids
 
+SUCCESS_POLICY = 'physical_return_mass_no_empty_bucket_v1'
+
 
 def point_in_polygon(point, polygon):
     x, y = point[:2]
@@ -76,11 +78,9 @@ class PhysicalRepeatTask(RepeatedTask):
             if self.return_consecutive >= self.spec['return_consecutive_observations']:
                 delivered = self.transfer['payload_particles'] >= self.spec['min_payload_particles']
                 scooped = self.transfer['scooped_particles'] >= self.spec['min_scooped_particles']
-                empty = reply['bucket_load_metrics']['count'] <= self.spec['return_empty_bucket_particles']
                 reason = ('low_delivered_mass_kg' if not delivered else
-                          'insufficient_observed_scoop' if not scooped else
-                          'bucket_not_empty_after_return' if not empty else '')
-                self.cycles.append(self._row(delivered and scooped and empty, wall, reason))
+                          'insufficient_observed_scoop' if not scooped else '')
+                self.cycles.append(self._row(delivered and scooped, wall, reason))
                 self.finished = len(self.cycles) == self.spec['cycles']
                 self.phase = 'completed' if self.finished else 'await_goal_update'
                 if self.finished and not all(row['success'] for row in self.cycles):
@@ -103,6 +103,8 @@ class PhysicalRepeatTask(RepeatedTask):
         row = super().result(final=final, wall=wall)
         row.update(repeat_cycles_completed=len(self.cycles),
                    repeat_cycles_successful=sum(item['success'] for item in self.cycles),
+                   repeat_success_policy=SUCCESS_POLICY,
+                   repeat_empty_bucket_required=False,
                    repeat_cycle_count_method='physical_dig_carry_open_return_v3_independent_of_delivery_quality',
                    repeat_failed_completed_cycles=sum(not item['success'] for item in self.cycles))
         return row

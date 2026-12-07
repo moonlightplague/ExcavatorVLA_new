@@ -18,7 +18,7 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     echo 'See baseline/README.md; baseline/collect_repeat.py --help lists baseline options.'
     return
 fi
-DATA_ROOT="${DATA_ROOT:-$BASE/data/repeat}"
+DATA_ROOT="${DATA_ROOT:-$BASE/data/repeat_new}"
 COUNT="${1:?Usage: ./collect_repeat.sh <successful_episodes> [workers] [gpu_ids] [scoops]}"
 WORKERS="${2:-${WORKERS:-1}}"
 SCOOPS="${4:-${SCOOPS_PER_EPISODE:-10}}"

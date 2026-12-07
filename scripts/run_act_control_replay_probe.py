@@ -27,6 +27,12 @@ def main():
     parser.add_argument('--cycles', type=int, choices=[1, 10], default=1)
     parser.add_argument('--variant', choices=['both', 'original', 'reconstructed'], default='both')
     parser.add_argument('--gpu', choices=['0', '1'])
+    parser.add_argument('--source', type=Path, default=BASE / 'data/repeat/export_repeat')
+    parser.add_argument('--checkpoint', type=Path, default=BASE /
+        'outputs/experiments/act_shortchunk_repeat40k_20261117_01/train/checkpoints/040000/pretrained_model')
+    parser.add_argument('--split-source', type=Path)
+    parser.add_argument('--raw-root', type=Path)
+    parser.add_argument('--recorded-footprint', action='store_true')
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -35,15 +41,17 @@ def main():
     from excavator_vlm.data.relabel import relabel_episode
     from excavator_vlm.data.action_limits import BUCKET20_PROFILE, PROFILES
 
-    source = BASE / 'data/repeat/export_repeat'
-    checkpoint = BASE / 'outputs/experiments/act_shortchunk_repeat40k_20261117_01/train/checkpoints/040000/pretrained_model'
-    split = json.loads((checkpoint / 'benchmark_provenance.json').read_text())['split_manifest']
+    source = args.source.resolve()
+    checkpoint = args.checkpoint.resolve()
+    split = (json.loads(args.split_source.read_text()) if args.split_source else
+             json.loads((checkpoint / 'benchmark_provenance.json').read_text())['split_manifest'])
     if args.episode not in split['train'] + split['validation']:
         raise ValueError('Compatibility probes must not use test parents')
     if args.variant == 'both' and args.gpu is not None:
         raise ValueError('The paired probe uses both GPUs; --gpu selects one unpaired variant')
     receipt_path = None
-    for path in (BASE / 'data/repeat/raw').glob('run_*/episode_*/export.json'):
+    raw_root = args.raw_root.resolve() if args.raw_root else source.parent / 'raw'
+    for path in raw_root.glob('run_*/episode_*/export.json'):
         receipt = json.loads(path.read_text())
         if (receipt.get('validated') and receipt.get('export_episode_index') == args.episode
                 and Path(receipt['export_dir']).resolve() == source.resolve()):
@@ -80,6 +88,8 @@ def main():
             source_split='train' if args.episode in split['train'] else 'validation',
             source_meta=str(meta_path), source_meta_sha256=digest(meta_path),
             scope='Expert-only recorded-cycle control compatibility probe; not model success'))
+    if args.recorded_footprint:
+        common['profile']['sand_polygon_xy'] = applied['scene_context']['sand_polygon_xy']
     atomic_json(out / 'numerical_repair.json', numerical)
     np.savez_compressed(out / 'reference_controls.npz', states=states,
                         original_actions=original_actions, repaired_actions=repaired)
